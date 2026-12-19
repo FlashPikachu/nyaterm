@@ -60,17 +60,25 @@ impl NyaTermApp {
                 cx.background_executor()
                     .timer(std::time::Duration::from_secs(300)),
                 control,
-                |_| {},
+                |_| {
+                    crate::features::sync::live_monitor::set_phase(
+                        "同步已达 5 分钟超时，正在等待当前请求退出",
+                    );
+                    let _ = this.update(cx, |this, cx| {
+                        this.request_settings_panel_refresh(cx);
+                        cx.notify();
+                    });
+                },
             )
             .await;
             let _ = this.update(cx, |this, cx| {
                 if registration.shutdown_cancelled(&result) {
-                    crate::features::sync::live_monitor::finish(None);
+                    crate::features::sync::live_monitor::finish_manual();
                     this.cloud_sync.cancel_job_for_shutdown();
                     cx.notify();
                     return;
                 }
-                crate::features::sync::live_monitor::finish(None);
+                crate::features::sync::live_monitor::finish_manual();
                 match result {
                     Ok(settings) => {
                         if let Some(settings) = settings {
@@ -152,7 +160,7 @@ impl NyaTermApp {
         if !self.begin_cloud_sync_snapshot_job(cx) {
             return;
         }
-        crate::features::sync::live_monitor::begin(if apply {
+        crate::features::sync::live_monitor::begin_manual(if apply {
             "手动同步（确认、应用并发布）"
         } else if resolution.is_some() {
             "手动同步（应用冲突选择）"
@@ -233,17 +241,25 @@ impl NyaTermApp {
                 cx.background_executor()
                     .timer(std::time::Duration::from_secs(300)),
                 control,
-                |_| {},
+                |_| {
+                    crate::features::sync::live_monitor::set_phase(
+                        "同步已达 5 分钟超时，正在等待当前请求退出",
+                    );
+                    let _ = this.update(cx, |this, cx| {
+                        this.request_settings_panel_refresh(cx);
+                        cx.notify();
+                    });
+                },
             )
             .await;
             let _ = this.update(cx, |this, cx| {
                 if registration.shutdown_cancelled(&result) {
-                    crate::features::sync::live_monitor::finish(None);
+                    crate::features::sync::live_monitor::finish_manual();
                     this.cloud_sync.cancel_job_for_shutdown();
                     cx.notify();
                     return;
                 }
-                crate::features::sync::live_monitor::finish(None);
+                crate::features::sync::live_monitor::finish_manual();
                 match result {
                     Ok((JobResult::Preview(preview), state)) => {
                         this.cloud_sync.set_v4_preview(*preview);
@@ -257,7 +273,7 @@ impl NyaTermApp {
                         // no successful sync" while the status bar just said
                         // the apply was verified.
                         let entry = report.history_entry(
-                            "manual_push",
+                            crate::features::sync::live_monitor::v4_trigger(),
                             Some(this.cloud_sync.settings().provider.clone()),
                             Some(started_at.elapsed().as_millis() as u64),
                         );
@@ -268,7 +284,7 @@ impl NyaTermApp {
                         let message = error.to_string();
                         let entry = nyaterm_core::CloudSyncHistoryEntry::sync(
                             "failed",
-                            "manual_push",
+                            crate::features::sync::live_monitor::v4_trigger(),
                             Some(this.cloud_sync.settings().provider.clone()),
                             None,
                             message.clone(),

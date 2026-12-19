@@ -41,6 +41,7 @@ impl NyaTermApp {
         if self.block_cloud_sync_for_settings_draft(cx) {
             return;
         }
+        crate::features::sync::live_monitor::set_v4_trigger("manual_push");
         self.run_provider_cloud_sync_push(false, cx);
     }
 
@@ -60,6 +61,7 @@ impl NyaTermApp {
             cx.notify();
             return;
         }
+        crate::features::sync::live_monitor::set_v4_trigger("manual_pull");
         self.run_provider_cloud_sync_pull(false, cx);
     }
 
@@ -75,6 +77,7 @@ impl NyaTermApp {
         if !self.cloud_sync.prepare_resolution(false) {
             return;
         }
+        crate::features::sync::live_monitor::set_v4_trigger("manual_push");
         if provider_action {
             self.run_provider_cloud_sync_push(true, cx);
         } else {
@@ -102,6 +105,7 @@ impl NyaTermApp {
         if !self.cloud_sync.prepare_resolution(true) {
             return;
         }
+        crate::features::sync::live_monitor::set_v4_trigger("manual_pull");
         if provider_action {
             self.run_provider_cloud_sync_pull(true, cx);
         } else {

@@ -51,6 +51,7 @@ impl NyaTermApp {
         if !self.begin_cloud_sync_job(cx) {
             return;
         }
+        crate::features::sync::live_monitor::begin_manual("测试连接");
         let settings = self.cloud_sync.settings().clone();
         let local_store = self.store_blocking_client();
         let provider = configured_cloud_sync_provider(&settings);
@@ -87,10 +88,12 @@ impl NyaTermApp {
             .await;
             let _ = this.update(cx, |this, cx| {
                 if registration.shutdown_cancelled(&result) {
+                    crate::features::sync::live_monitor::finish_manual();
                     this.cloud_sync.cancel_job_for_shutdown();
                     cx.notify();
                     return;
                 }
+                crate::features::sync::live_monitor::finish_manual();
                 match result {
                     Ok(checked) => {
                         let status = t!("settings.syncTestSuccess").to_string();
@@ -128,6 +131,11 @@ impl NyaTermApp {
         if !self.begin_cloud_sync_snapshot_job(cx) {
             return;
         }
+        crate::features::sync::live_monitor::begin_manual(if force {
+            "手动同步（强制推送）"
+        } else {
+            "手动同步（推送）"
+        });
         let resolution = if force {
             self.cloud_sync.take_resolution()
         } else {
@@ -197,10 +205,12 @@ impl NyaTermApp {
             .await;
             let _ = this.update(cx, |this, cx| {
                 if registration.shutdown_cancelled(&result) {
+                    crate::features::sync::live_monitor::finish_manual();
                     this.cloud_sync.cancel_job_for_shutdown();
                     cx.notify();
                     return;
                 }
+                crate::features::sync::live_monitor::finish_manual();
                 match result {
                     Ok((result, cleanup_options)) => {
                         schedule_cloud_sync_cleanup(
@@ -308,6 +318,11 @@ impl NyaTermApp {
         } else {
             t!("settings.syncPullingLocal")
         });
+        crate::features::sync::live_monitor::begin_manual(if force {
+            "手动同步（强制拉取本地）"
+        } else {
+            "手动同步（拉取本地）"
+        });
         self.shell.set_status(t!("settings.syncPullStarted"));
         let control = CloudSyncOperationControl::default();
         let Some(registration) =
@@ -368,10 +383,12 @@ impl NyaTermApp {
             .await;
             let _ = this.update(cx, |this, cx| {
                 if registration.shutdown_cancelled(&result) {
+                    crate::features::sync::live_monitor::finish_manual();
                     this.cloud_sync.cancel_job_for_shutdown();
                     cx.notify();
                     return;
                 }
+                crate::features::sync::live_monitor::finish_manual();
                 match result {
                     Ok((result, cleanup_options)) => {
                         schedule_cloud_sync_cleanup(
@@ -455,6 +472,11 @@ impl NyaTermApp {
         if !self.begin_cloud_sync_snapshot_job(cx) {
             return;
         }
+        crate::features::sync::live_monitor::begin_manual(if force {
+            "手动同步（强制推送）"
+        } else {
+            "手动同步（推送）"
+        });
         let resolution = if force {
             self.cloud_sync.take_resolution()
         } else {
@@ -527,10 +549,12 @@ impl NyaTermApp {
             .await;
             let _ = this.update(cx, |this, cx| {
                 if registration.shutdown_cancelled(&result) {
+                    crate::features::sync::live_monitor::finish_manual();
                     this.cloud_sync.cancel_job_for_shutdown();
                     cx.notify();
                     return;
                 }
+                crate::features::sync::live_monitor::finish_manual();
                 match result {
                     Ok((result, cleanup_options)) => {
                         schedule_cloud_sync_cleanup(
@@ -641,6 +665,11 @@ impl NyaTermApp {
         } else {
             t!("settings.syncPullingProvider", provider = provider)
         });
+        crate::features::sync::live_monitor::begin_manual(if force {
+            "手动同步（强制拉取）"
+        } else {
+            "手动同步（拉取）"
+        });
         self.shell
             .set_status(t!("settings.syncProviderPullStarted"));
         let control = CloudSyncOperationControl::default();
@@ -700,10 +729,12 @@ impl NyaTermApp {
             .await;
             let _ = this.update(cx, |this, cx| {
                 if registration.shutdown_cancelled(&result) {
+                    crate::features::sync::live_monitor::finish_manual();
                     this.cloud_sync.cancel_job_for_shutdown();
                     cx.notify();
                     return;
                 }
+                crate::features::sync::live_monitor::finish_manual();
                 match result {
                     Ok((result, cleanup_options)) => {
                         schedule_cloud_sync_cleanup(
@@ -795,6 +826,7 @@ impl NyaTermApp {
         if !self.begin_cloud_sync_snapshot_job(cx) {
             return;
         }
+        crate::features::sync::live_monitor::begin_manual("手动同步（恢复远端快照）");
         let runtime = self.runtime.clone();
         let settings = self.cloud_sync.settings().clone();
         let local_store = self.store_blocking_client();
@@ -852,10 +884,12 @@ impl NyaTermApp {
             .await;
             let _ = this.update(cx, |this, cx| {
                 if registration.shutdown_cancelled(&result) {
+                    crate::features::sync::live_monitor::finish_manual();
                     this.cloud_sync.cancel_job_for_shutdown();
                     cx.notify();
                     return;
                 }
+                crate::features::sync::live_monitor::finish_manual();
                 match result {
                     Ok((result, cleanup_options)) => {
                         schedule_cloud_sync_cleanup(

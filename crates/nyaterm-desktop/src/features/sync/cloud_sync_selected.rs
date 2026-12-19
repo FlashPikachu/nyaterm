@@ -496,6 +496,7 @@ pub(super) fn preview(
             }
         }
     }
+    super::live_monitor::set_phase("正在拉取远端对象（selected_prepare）");
     let sources = super::cloud_sync_provider::with_remote(
         store,
         settings,
@@ -640,6 +641,7 @@ pub(super) fn apply_and_publish(
     // Re-reading does not rebase decisions. The Store checks the same local
     // generation and saved settings immediately before the atomic commit.
     let mut verification = preview.apply.local.clone();
+    super::live_monitor::set_phase("正在校验远端对象（selected_verify）");
     super::cloud_sync_provider::with_remote(
         store,
         settings,
@@ -706,6 +708,7 @@ pub(super) fn apply_and_publish(
         })
         .map_err(store_error)?;
     let deferred = record.deferred.iter().map(field_label).collect();
+    super::live_monitor::set_phase("正在上传并回读校验（selected_publish）");
     let outcome = super::cloud_sync_provider::with_remote(
         store,
         settings,

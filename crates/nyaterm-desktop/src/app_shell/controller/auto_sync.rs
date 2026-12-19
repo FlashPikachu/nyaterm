@@ -109,7 +109,7 @@ impl DesktopController {
             return;
         };
         self.request_tray_refresh(cx);
-        crate::features::sync::live_monitor::begin(
+        crate::features::sync::live_monitor::begin_auto(
             crate::features::sync::live_monitor::auto_trigger_label(trigger),
         );
         self.refresh_sync_monitor_windows(cx);
@@ -206,7 +206,7 @@ impl DesktopController {
                 }
                 if registration.shutdown_cancelled(&result) {
                     controller.auto_sync.cancel_for_shutdown();
-                    crate::features::sync::live_monitor::finish(None);
+                    crate::features::sync::live_monitor::finish_auto();
                     controller.request_tray_refresh(cx);
                     return;
                 }
@@ -286,7 +286,7 @@ impl DesktopController {
         refresh_history: bool,
         cx: &mut Context<Self>,
     ) {
-        crate::features::sync::live_monitor::finish(None);
+        crate::features::sync::live_monitor::finish_auto();
         for entry in self.windows.values() {
             let _ = entry.shell.update(cx, |shell, cx| {
                 if let Some(app) = shell.app.as_ref() {

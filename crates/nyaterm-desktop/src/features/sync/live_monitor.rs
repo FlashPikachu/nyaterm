@@ -1,8 +1,8 @@
 //! Non-invasive runtime monitor for cloud synchronization.
 //!
 //! Kept isolated in a single file so upstream rebases stay trivial: existing
-//! call sites only invoke one-line `begin` / `finish` / `record_block` hooks
-//! and optionally mount `render_strip`.
+//! call sites only invoke one-line `begin_*` / `finish_*` / `set_phase` /
+//! `record_block` hooks and optionally mount `render_strip`.
 
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -13,13 +13,20 @@ use crate::theme::ThemePalette;
 
 const BLOCK_NOTICE_TTL: Duration = Duration::from_secs(60);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Owner {
+    Auto,
+    Manual,
+}
+
 #[derive(Debug, Default)]
 struct MonitorState {
+    owner: Option<Owner>,
     running_label: Option<String>,
     started_at: Option<Instant>,
     last_block_reason: Option<String>,
     last_block_at: Option<Instant>,
-    last_event: Option<String>,
+    last_v4_trigger: Option<&'static str>,
 }
 
 #[derive(Debug, Clone)]
@@ -28,7 +35,6 @@ pub(crate) struct MonitorSnapshot {
     pub running_label: Option<String>,
     pub elapsed_secs: Option<u64>,
     pub block_reason: Option<String>,
-    pub last_event: Option<String>,
 }
 
 fn state() -> &'static Mutex<MonitorState> {
@@ -42,22 +48,59 @@ fn lock() -> std::sync::MutexGuard<'static, MonitorState> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-pub(crate) fn begin(label: impl Into<String>) {
+/// Start tracking a background auto-sync job. Does not overwrite an active
+/// manual job so `auto_focus` (`operation_busy`) never clobbers real progress.
+pub(crate) fn begin_auto(label: impl Into<String>) {
     let mut guard = lock();
+    if guard.owner == Some(Owner::Manual) {
+        return;
+    }
+    guard.owner = Some(Owner::Auto);
     guard.running_label = Some(label.into());
     guard.started_at = Some(Instant::now());
 }
 
-pub(crate) fn finish(event: Option<String>) {
+/// Finish an auto-sync job. Only clears state when owned by `Owner::Auto`.
+pub(crate) fn finish_auto() {
     let mut guard = lock();
-    guard.running_label = None;
-    guard.started_at = None;
-    if let Some(event) = event {
-        let trimmed = event.trim();
-        if !trimmed.is_empty() {
-            guard.last_event = Some(trimmed.to_string());
-        }
+    if guard.owner == Some(Owner::Auto) {
+        guard.owner = None;
+        guard.running_label = None;
+        guard.started_at = None;
     }
+}
+
+pub(crate) fn begin_manual(label: impl Into<String>) {
+    let mut guard = lock();
+    guard.owner = Some(Owner::Manual);
+    guard.running_label = Some(label.into());
+    guard.started_at = Some(Instant::now());
+}
+
+pub(crate) fn finish_manual() {
+    let mut guard = lock();
+    if guard.owner == Some(Owner::Manual) {
+        guard.owner = None;
+        guard.running_label = None;
+        guard.started_at = None;
+    }
+}
+
+/// Update the active phase description without resetting the elapsed timer.
+pub(crate) fn set_phase(label: impl Into<String>) {
+    let mut guard = lock();
+    if guard.owner.is_some() {
+        guard.running_label = Some(label.into());
+    }
+}
+
+pub(crate) fn set_v4_trigger(trigger: &'static str) {
+    let mut guard = lock();
+    guard.last_v4_trigger = Some(trigger);
+}
+
+pub(crate) fn v4_trigger() -> &'static str {
+    lock().last_v4_trigger.unwrap_or("manual_push")
 }
 
 pub(crate) fn record_block(reason: impl Into<String>) {
@@ -92,7 +135,6 @@ pub(crate) fn snapshot() -> MonitorSnapshot {
         running_label: guard.running_label.clone(),
         elapsed_secs,
         block_reason,
-        last_event: guard.last_event.clone(),
     }
 }
 
