@@ -676,6 +676,10 @@ impl SettingsPanel {
                         .flex()
                         .flex_col()
                         .gap_3()
+                        .when_some(
+                            crate::features::sync::live_monitor::render_strip(palette),
+                            |this, strip| this.child(strip),
+                        )
                         .when_some(action_block_message, |this, message| {
                             this.child(
                                 div()

@@ -12,7 +12,7 @@ use super::panel::{
 };
 
 impl NyaTermApp {
-    pub(in crate::features) fn request_settings_panel_refresh(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn request_settings_panel_refresh(&mut self, cx: &mut Context<Self>) {
         if !self.settings.request_panel_refresh() {
             return;
         }

@@ -257,6 +257,10 @@ impl NyaTermApp {
             .flex_col()
             .gap_2()
             .child(heading)
+            .when_some(
+                crate::features::sync::live_monitor::render_strip(palette),
+                |this, strip| this.child(strip),
+            )
             .child(
                 div()
                     .pl_4()

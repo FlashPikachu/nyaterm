@@ -80,10 +80,12 @@ impl NyaTermApp {
         cx: &mut Context<Self>,
     ) -> Option<ConfigurationReplacementLease> {
         if let Some(message) = self.configuration_replacement_message(local_key, cx) {
+            crate::features::sync::live_monitor::record_block(&message);
             self.shell.set_status(message.clone());
             self.cloud_sync.set_status(message.clone());
             self.settings.set_store_message(message);
             self.retry_configuration_refresh(cx);
+            self.request_settings_panel_refresh(cx);
             cx.notify();
             return None;
         }

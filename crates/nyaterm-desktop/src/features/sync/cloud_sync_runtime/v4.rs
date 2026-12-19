@@ -65,10 +65,12 @@ impl NyaTermApp {
             .await;
             let _ = this.update(cx, |this, cx| {
                 if registration.shutdown_cancelled(&result) {
+                    crate::features::sync::live_monitor::finish(None);
                     this.cloud_sync.cancel_job_for_shutdown();
                     cx.notify();
                     return;
                 }
+                crate::features::sync::live_monitor::finish(None);
                 match result {
                     Ok(settings) => {
                         if let Some(settings) = settings {
@@ -150,6 +152,13 @@ impl NyaTermApp {
         if !self.begin_cloud_sync_snapshot_job(cx) {
             return;
         }
+        crate::features::sync::live_monitor::begin(if apply {
+            "手动同步（确认、应用并发布）"
+        } else if resolution.is_some() {
+            "手动同步（应用冲突选择）"
+        } else {
+            "手动同步（生成预览）"
+        });
         let previous = if apply || resolution.is_some() {
             self.cloud_sync.take_v4_preview()
         } else {
@@ -229,10 +238,12 @@ impl NyaTermApp {
             .await;
             let _ = this.update(cx, |this, cx| {
                 if registration.shutdown_cancelled(&result) {
+                    crate::features::sync::live_monitor::finish(None);
                     this.cloud_sync.cancel_job_for_shutdown();
                     cx.notify();
                     return;
                 }
+                crate::features::sync::live_monitor::finish(None);
                 match result {
                     Ok((JobResult::Preview(preview), state)) => {
                         this.cloud_sync.set_v4_preview(*preview);

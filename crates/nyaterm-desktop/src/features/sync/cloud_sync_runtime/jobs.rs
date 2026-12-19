@@ -961,8 +961,11 @@ impl NyaTermApp {
             return false;
         }
         if other_job_running || !self.cloud_sync.begin_job() {
-            self.shell
-                .set_status(t!("settings.syncOperationInProgress"));
+            let msg = t!("settings.syncOperationInProgress").to_string();
+            crate::features::sync::live_monitor::record_block(&msg);
+            self.cloud_sync.set_status(msg.clone());
+            self.shell.set_status(msg);
+            self.request_settings_panel_refresh(cx);
             cx.notify();
             return false;
         }

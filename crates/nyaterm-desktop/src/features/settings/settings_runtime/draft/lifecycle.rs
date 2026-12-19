@@ -103,9 +103,11 @@ impl NyaTermApp {
         if !self.settings_draft_dirty() {
             return false;
         }
-        self.cloud_sync
-            .set_status(t!("settings.applySettingsFirst"));
-        self.shell.set_status(self.cloud_sync.status().to_string());
+        let msg = t!("settings.applySettingsFirst").to_string();
+        crate::features::sync::live_monitor::record_block(&msg);
+        self.cloud_sync.set_status(msg.clone());
+        self.shell.set_status(msg);
+        self.request_settings_panel_refresh(cx);
         cx.notify();
         true
     }

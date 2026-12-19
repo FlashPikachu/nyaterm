@@ -514,15 +514,16 @@ impl SettingsPanel {
             }
         }
 
-        if actions_enabled {
-            content = content.child(settings_button(
+        content = content.child(
+            settings_button(
                 "sync-v3-apply",
                 t!("settings.syncV3Apply"),
                 cx.listener(|this, _, _, cx| {
                     this.with_app(cx, |app, cx| app.apply_cloud_sync_v3_preview(cx));
                 }),
-            ));
-        }
+            )
+            .disabled(!actions_enabled),
+        );
         content.into_any_element()
     }
 }

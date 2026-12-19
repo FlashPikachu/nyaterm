@@ -109,6 +109,10 @@ impl DesktopController {
             return;
         };
         self.request_tray_refresh(cx);
+        crate::features::sync::live_monitor::begin(
+            crate::features::sync::live_monitor::auto_trigger_label(trigger),
+        );
+        self.refresh_sync_monitor_windows(cx);
         let worker_controls = controls.clone();
         let task = scheduler.submit_task("cloud-sync-auto", move |_| {
             let before_apply = || {
@@ -202,6 +206,7 @@ impl DesktopController {
                 }
                 if registration.shutdown_cancelled(&result) {
                     controller.auto_sync.cancel_for_shutdown();
+                    crate::features::sync::live_monitor::finish(None);
                     controller.request_tray_refresh(cx);
                     return;
                 }
@@ -281,6 +286,7 @@ impl DesktopController {
         refresh_history: bool,
         cx: &mut Context<Self>,
     ) {
+        crate::features::sync::live_monitor::finish(None);
         for entry in self.windows.values() {
             let _ = entry.shell.update(cx, |shell, cx| {
                 if let Some(app) = shell.app.as_ref() {
@@ -290,6 +296,19 @@ impl DesktopController {
                             app.queue_cloud_sync_history_refresh(None, cx);
                         }
                         app.apply_auto_cloud_sync_result(result, cx);
+                    });
+                }
+            });
+        }
+    }
+
+    fn refresh_sync_monitor_windows(&self, cx: &mut Context<Self>) {
+        for entry in self.windows.values() {
+            let _ = entry.shell.update(cx, |shell, cx| {
+                if let Some(app) = shell.app.as_ref() {
+                    app.update(cx, |app, cx| {
+                        app.request_settings_panel_refresh(cx);
+                        cx.notify();
                     });
                 }
             });

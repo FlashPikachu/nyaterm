@@ -7,6 +7,7 @@ mod cloud_sync_selected;
 mod cloud_sync_v4;
 mod coordinator;
 pub(crate) mod io_runtime;
+pub(crate) mod live_monitor;
 pub(crate) mod operation;
 mod state;
 pub(in crate::features) use cloud_sync_v4::ConflictSummary as V4ConflictSummary;
