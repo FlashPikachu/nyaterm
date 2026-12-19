@@ -1,6 +1,9 @@
 name: Fork Windows Build
 
 on:
+  push:
+    tags:
+      - 'pri*'
   workflow_dispatch:
     inputs:
       build_msi:
@@ -10,7 +13,7 @@ on:
         type: boolean
 
 permissions:
-  contents: read
+  contents: write
 
 env:
   CARGO_TERM_COLOR: always
@@ -56,13 +59,13 @@ jobs:
         run: ./scripts/ci/install-nsis.ps1
 
       - name: Install .NET for WiX
-        if: ${{ inputs.build_msi }}
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.build_msi }}
         uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '8.0.x'
 
       - name: Install WiX
-        if: ${{ inputs.build_msi }}
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.build_msi }}
         shell: pwsh
         run: ./scripts/ci/install-wix.ps1
 
@@ -89,3 +92,10 @@ jobs:
           overwrite: true
           if-no-files-found: error
           retention-days: 14
+
+      - name: Publish GitHub Release
+        if: ${{ startsWith(github.ref, 'refs/tags/pri') }}
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true
