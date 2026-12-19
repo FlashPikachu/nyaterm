@@ -1,0 +1,90 @@
+name: Fork Windows Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_msi:
+        description: Also install .NET 8 and WiX 6.0.2 to build the MSI installer
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: '0'
+  TARGET: x86_64-pc-windows-msvc
+
+jobs:
+  build-windows-x64:
+    name: Build Windows x64 installer
+    runs-on: windows-2025
+    timeout-minutes: 90
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.100.1'
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: fork-windows-x64
+          cache-on-failure: true
+
+      - name: Configure MSVC developer environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: amd64
+
+      - name: Install NSIS
+        shell: pwsh
+        run: ./scripts/ci/install-nsis.ps1
+
+      - name: Install .NET for WiX
+        if: ${{ inputs.build_msi }}
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Install WiX
+        if: ${{ inputs.build_msi }}
+        shell: pwsh
+        run: ./scripts/ci/install-wix.ps1
+
+      - name: Prepare bundled ConPTY
+        run: python scripts/release/prepare_conpty.py
+
+      - name: Package native application (Windows MSVC)
+        shell: pwsh
+        run: |
+          # Preserve the MSVC linker selected by ilammy/msvc-dev-cmd.
+          $linker = (Get-Command link.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+          if ($linker -notmatch '\\VC\\Tools\\MSVC\\[^\\]+\\bin\\HostX64\\(x64|arm64)\\link\.exe$') {
+            throw "Expected Visual Studio MSVC linker, got: $linker"
+          }
+          Write-Host "Using MSVC linker: $linker"
+          python scripts/release/package_native.py "$env:TARGET"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload Windows package artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: nyaterm-windows-x64
+          path: dist/*
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 14
