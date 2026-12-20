@@ -338,10 +338,20 @@ impl State {
                 return reply(200, self.item(&id, provider));
             }
             let id = path.rsplit('/').next().unwrap();
+            if req.method == "DELETE" {
+                return if self.nodes.remove(id).is_some() {
+                    Reply::new(204, Vec::new())
+                } else {
+                    missing()
+                };
+            }
             if req.method == "PATCH" {
                 if data["trashed"] == true {
-                    self.nodes.remove(id);
-                    return reply(200, json!({}));
+                    return if self.nodes.remove(id).is_some() {
+                        reply(200, json!({}))
+                    } else {
+                        missing()
+                    };
                 }
                 return self.move_item(id, query.get("addParents").unwrap(), None, provider);
             }

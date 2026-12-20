@@ -7,8 +7,63 @@ use nyaterm_store::sync_selection::SelectedReplica;
 use nyaterm_sync::engine::{ReplicaSnapshot, SyncReplica, digest};
 use nyaterm_sync::extensions::{ExtensionPublication, WRITERS_PREFIX, parse_path};
 use nyaterm_sync::protocol::{PublicationId, PublishedReplica};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::sync::{Mutex, OnceLock};
 use uuid::Uuid;
+
+const MAX_VERIFIED_OBJECTS: usize = 4096;
+const MAX_VERIFIED_OBJECT_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Default)]
+struct VerifiedObjectCache {
+    entries: HashMap<(String, String), Vec<u8>>,
+    order: VecDeque<(String, String)>,
+    total_bytes: usize,
+}
+
+impl VerifiedObjectCache {
+    fn get(&self, key: &(String, String)) -> Option<Vec<u8>> {
+        self.entries.get(key).cloned()
+    }
+
+    fn insert(&mut self, key: (String, String), bytes: Vec<u8>) {
+        if bytes.len() > MAX_VERIFIED_OBJECT_BYTES || self.entries.contains_key(&key) {
+            return;
+        }
+        while self.entries.len() >= MAX_VERIFIED_OBJECTS
+            || self.total_bytes.saturating_add(bytes.len()) > MAX_VERIFIED_OBJECT_BYTES
+        {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&oldest) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.len());
+            }
+        }
+        self.total_bytes = self.total_bytes.saturating_add(bytes.len());
+        self.order.push_back(key.clone());
+        self.entries.insert(key, bytes);
+    }
+}
+
+fn verified_object_cache() -> &'static Mutex<VerifiedObjectCache> {
+    static CACHE: OnceLock<Mutex<VerifiedObjectCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(VerifiedObjectCache::default()))
+}
+
+fn get_verified_object(relative: &str, hash: &str) -> Option<Vec<u8>> {
+    verified_object_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&(relative.to_owned(), hash.to_owned()))
+}
+
+fn cache_verified_object(relative: &str, hash: &str, bytes: &[u8]) {
+    verified_object_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert((relative.to_owned(), hash.to_owned()), bytes.to_vec());
+}
 
 pub(super) struct Sources {
     pub basic: Vec<ReplicaSnapshot>,
@@ -121,7 +176,10 @@ pub(super) fn read(
         {
             continue;
         }
-        let mut entries = files(remote, options, settings, extensions)?;
+        let listed_entries: BTreeSet<String> = files(remote, options, settings, extensions)?
+            .into_iter()
+            .collect();
+        let mut entries = listed_entries.clone();
         // A process can die after writing bytes but before registering its
         // writer. Our durable pending ticket supplies that missing discovery.
         for (path, pending) in &local.pending {
@@ -133,10 +191,9 @@ pub(super) fn read(
                         !pending.selection.enabled(category) || settings.selection.enabled(category)
                     })
             {
-                entries.push(remote_path(&options.remote_root, path));
+                entries.insert(remote_path(&options.remote_root, path));
             }
         }
-        let entries = entries.into_iter().collect::<BTreeSet<_>>();
         if entries.len() > 20_000 {
             return Err(invalid());
         }
@@ -156,20 +213,29 @@ pub(super) fn read(
             {
                 return Err(invalid());
             }
-            let Some(bytes) = remote.read_if_exists(&entry)? else {
-                if local.pending.contains_key(relative) {
-                    continue;
+            let listed_on_remote = listed_entries.contains(&entry);
+            let bytes = if let Some(cached) =
+                listed_on_remote.then(|| get_verified_object(relative, &id.hash)).flatten()
+            {
+                cached
+            } else {
+                let Some(bytes) = remote.read_if_exists(&entry)? else {
+                    if local.pending.contains_key(relative) {
+                        continue;
+                    }
+                    return Err(CloudSyncError::StaleRemoteRevision);
+                };
+                if !id.verifies(&bytes) {
+                    if local.pending.get(relative).is_some_and(|pending| {
+                        pending.pending.id == id && id.verifies(&pending.pending.bytes)
+                    }) {
+                        continue;
+                    }
+                    return Err(invalid());
                 }
-                return Err(CloudSyncError::StaleRemoteRevision);
+                cache_verified_object(relative, &id.hash, &bytes);
+                bytes
             };
-            if !id.verifies(&bytes) {
-                if local.pending.get(relative).is_some_and(|pending| {
-                    pending.pending.id == id && id.verifies(&pending.pending.bytes)
-                }) {
-                    continue;
-                }
-                return Err(invalid());
-            }
             result.signature.push((relative.into(), digest(&bytes)));
             if extensions {
                 let publication = ExtensionPublication::open(
@@ -214,7 +280,9 @@ fn publication_error(error: nyaterm_sync::protocol::PublicationError) -> CloudSy
 
 #[cfg(test)]
 mod publication_error_tests {
-    use super::{invalid, publication_error};
+    use super::{
+        MAX_VERIFIED_OBJECT_BYTES, VerifiedObjectCache, invalid, publication_error,
+    };
     use nyaterm_core::{CloudSyncError, PortableSnapshotError};
     use nyaterm_sync::protocol::PublicationError;
 
@@ -233,5 +301,28 @@ mod publication_error_tests {
                 limit_bytes: 123
             })
         ));
+    }
+
+    #[test]
+    fn verified_object_cache_keys_by_path_and_hash_and_bounds_memory() {
+        let mut cache = VerifiedObjectCache::default();
+        let key_a = ("sync/v5/writers/w/1-aaa.bin".to_owned(), "aaa".to_owned());
+        let key_b = ("sync/v5/writers/w/1-bbb.bin".to_owned(), "bbb".to_owned());
+        cache.insert(key_a.clone(), b"payload-a".to_vec());
+        cache.insert(key_b.clone(), b"payload-b".to_vec());
+        assert_eq!(cache.get(&key_a).as_deref(), Some(b"payload-a".as_slice()));
+        assert_eq!(cache.get(&key_b).as_deref(), Some(b"payload-b".as_slice()));
+        assert!(
+            cache
+                .get(&("sync/v5/writers/w/1-aaa.bin".to_owned(), "other".to_owned()))
+                .is_none()
+        );
+
+        // Oversized single objects are ignored instead of wiping the cache.
+        cache.insert(
+            ("sync/v5/writers/w/2-huge.bin".to_owned(), "huge".to_owned()),
+            vec![0u8; MAX_VERIFIED_OBJECT_BYTES + 1],
+        );
+        assert_eq!(cache.get(&key_a).as_deref(), Some(b"payload-a".as_slice()));
     }
 }

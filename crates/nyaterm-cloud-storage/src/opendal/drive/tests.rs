@@ -610,3 +610,48 @@ fn destination_identity_uses_server_drive_id_independent_of_configured_root() {
         );
     }
 }
+
+#[test]
+fn google_drive_opendal_reuses_listed_ids_and_recovers_from_stale_404() {
+    let fixture = DriveFixture::new();
+    let writer = remote(&fixture, DriveProvider::Google);
+    writer.write_sync_file("space/sync/v5/a.bin", b"one").unwrap();
+    writer.write_sync_file("space/sync/v5/b.bin", b"two").unwrap();
+
+    // Fresh remote with empty ID cache.
+    let reader = remote(&fixture, DriveProvider::Google);
+    fixture.server.requests.lock().unwrap().clear();
+
+    let listed = reader.list_files("space/sync/v5").unwrap();
+    assert_eq!(listed.len(), 2);
+    let after_list = fixture.server.requests.lock().unwrap().len();
+
+    // Reading both listed files must use cached IDs directly (1 alt=media request each).
+    assert_eq!(
+        reader.read_if_exists("space/sync/v5/a.bin").unwrap().as_deref(),
+        Some(b"one".as_slice())
+    );
+    assert_eq!(
+        reader.read_if_exists("space/sync/v5/b.bin").unwrap().as_deref(),
+        Some(b"two".as_slice())
+    );
+    let after_reads = fixture.server.requests.lock().unwrap().len();
+    assert_eq!(after_reads - after_list, 2);
+
+    // Replace a.bin externally so its cached ID returns 404; reader must recover.
+    {
+        let mut state = fixture.state.lock().unwrap();
+        let (old_id, parent_id) = state
+            .nodes
+            .iter()
+            .find(|(_, node)| node.name == "a.bin" && !node.folder)
+            .map(|(id, node)| (id.clone(), node.parent.clone()))
+            .unwrap();
+        state.nodes.remove(&old_id);
+        state.insert(&parent_id, "a.bin", false, b"one-replaced".to_vec());
+    }
+    assert_eq!(
+        reader.read_if_exists("space/sync/v5/a.bin").unwrap().as_deref(),
+        Some(b"one-replaced".as_slice())
+    );
+}

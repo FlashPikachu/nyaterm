@@ -1,4 +1,5 @@
 //! Drive service adapters. Protocol and durable pending ownership stay above this layer.
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -14,7 +15,7 @@ use opendal::{ErrorKind, HttpTransport, HttpTransporter, OperationContext, Opera
 use serde_json::{Value, json};
 
 use super::drive_http::{
-    ALIYUN, DriveHttp, GOOGLE_FILES, GRAPH, conflict, decode, invalid, request, text,
+    ALIYUN, DriveHttp, GOOGLE_FILES, GRAPH, MANAGED, conflict, decode, invalid, request, text,
 };
 use super::error::{Failure, failure, map_error, storage_error};
 use super::path as validate_path;
@@ -27,12 +28,91 @@ use nyaterm_core::cloud_sync::error::CloudStorageErrorKind;
 
 const FOLDER: &str = "application/vnd.google-apps.folder";
 
+#[derive(Default)]
+struct GoogleDriveIdCache {
+    folders: HashMap<String, Item>,
+    files: HashMap<String, Item>,
+}
+
+impl GoogleDriveIdCache {
+    fn get_item(&self, full: &str) -> Option<Item> {
+        if full.is_empty() {
+            return Some(Item {
+                id: "root".into(),
+                name: "root".into(),
+                folder: true,
+                size: None,
+                etag: None,
+            });
+        }
+        self.files
+            .get(full)
+            .or_else(|| self.folders.get(full))
+            .cloned()
+    }
+
+    fn deepest_folder(&self, segments: &[&str]) -> (Item, usize) {
+        for len in (1..=segments.len()).rev() {
+            let key = segments[..len].join("/");
+            if let Some(item) = self.folders.get(&key) {
+                return (item.clone(), len);
+            }
+        }
+        (
+            Item {
+                id: "root".into(),
+                name: "root".into(),
+                folder: true,
+                size: None,
+                etag: None,
+            },
+            0,
+        )
+    }
+
+    fn insert(&mut self, full: String, item: Item) {
+        if full.is_empty() || item.id.is_empty() {
+            return;
+        }
+        if item.folder {
+            self.files.remove(&full);
+            self.folders.insert(full, item);
+        } else {
+            self.folders.remove(&full);
+            self.files.insert(full, item);
+        }
+    }
+
+    fn invalidate_path(&mut self, full: &str) {
+        if full.is_empty() {
+            self.folders.clear();
+            self.files.clear();
+            return;
+        }
+        self.files.remove(full);
+        self.folders.remove(full);
+        let prefix = format!("{full}/");
+        self.folders.retain(|k, _| !k.starts_with(&prefix));
+        self.files.retain(|k, _| !k.starts_with(&prefix));
+    }
+
+    fn invalidate_file_and_parent(&mut self, full: &str) {
+        self.files.remove(full);
+        if let Some((parent, _)) = full.rsplit_once('/')
+            && !parent.is_empty()
+        {
+            self.invalidate_path(parent);
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Session {
     provider: DriveProvider,
     root: String,
     drive_type: String,
     transport: Transport,
+    google_ids: Arc<Mutex<GoogleDriveIdCache>>,
 }
 
 pub struct OpenDalDriveRemote {
@@ -101,6 +181,7 @@ impl OpenDalDriveRemote {
                 root: path(&settings.root)?,
                 drive_type: drive_type.into(),
                 transport,
+                google_ids: Arc::new(Mutex::new(GoogleDriveIdCache::default())),
             },
             worker: Worker::with_context(|| Ok(()))?,
         })
@@ -280,27 +361,92 @@ impl Session {
             .map(|v| self.parse_item(v))
             .collect()
     }
-    async fn lookup_full(&self, full: &str) -> opendal::Result<Option<Item>> {
-        let result = match self.provider {
-            DriveProvider::Google => {
-                let mut parent = Item {
+    async fn google_read_by_id(&self, id: &str) -> opendal::Result<Vec<u8>> {
+        let url = format!("{GOOGLE_FILES}/{id}?alt=media");
+        let req = http::Request::builder()
+            .method("GET")
+            .uri(&url)
+            .header("authorization", MANAGED)
+            .body(opendal::Buffer::new())
+            .map_err(|_| invalid())?;
+        let response = self.transport.fetch(req).await?;
+        Ok(response.into_body().to_buffer().await?.to_vec())
+    }
+    async fn lookup_google(
+        &self,
+        full: &str,
+        use_cache: bool,
+    ) -> opendal::Result<Option<(Item, bool)>> {
+        let normalized = full.trim_matches('/');
+        if normalized.is_empty() {
+            return Ok(Some((
+                Item {
                     id: "root".into(),
                     name: "root".into(),
                     folder: true,
                     size: None,
                     etag: None,
-                };
-                for segment in full.split('/').filter(|s| !s.is_empty()) {
-                    if !parent.folder {
-                        return Err(invalid());
-                    }
-                    let children = self.google_children(&parent.id, Some(segment)).await?;
-                    let Some(item) = children.into_iter().find(|v| v.name == segment) else {
-                        return Ok(None);
-                    };
-                    parent = item;
+                },
+                false,
+            )));
+        }
+        if use_cache
+            && let Some(cached) = self
+                .google_ids
+                .lock()
+                .expect("google drive id cache")
+                .get_item(normalized)
+        {
+            return Ok(Some((cached, true)));
+        }
+        let segments: Vec<&str> = normalized.split('/').filter(|s| !s.is_empty()).collect();
+        let (mut parent, start_index) = if use_cache {
+            self.google_ids
+                .lock()
+                .expect("google drive id cache")
+                .deepest_folder(&segments)
+        } else {
+            (
+                Item {
+                    id: "root".into(),
+                    name: "root".into(),
+                    folder: true,
+                    size: None,
+                    etag: None,
+                },
+                0,
+            )
+        };
+        for idx in start_index..segments.len() {
+            let segment = segments[idx];
+            if !parent.folder {
+                return Err(invalid());
+            }
+            let children = self.google_children(&parent.id, Some(segment)).await?;
+            let Some(item) = children.into_iter().find(|v| v.name == segment) else {
+                if !use_cache {
+                    self.google_ids
+                        .lock()
+                        .expect("google drive id cache")
+                        .invalidate_path(&segments[..=idx].join("/"));
                 }
-                return Ok(Some(parent));
+                return Ok(None);
+            };
+            self.google_ids
+                .lock()
+                .expect("google drive id cache")
+                .insert(segments[..=idx].join("/"), item.clone());
+            parent = item;
+        }
+        Ok(Some((parent, false)))
+    }
+    async fn lookup_full(&self, full: &str) -> opendal::Result<Option<Item>> {
+        let result = match self.provider {
+            DriveProvider::Google => {
+                return self
+                    .lookup_google(full, true)
+                    .await
+                    .map(|opt| opt.map(|(item, _)| item));
             }
             DriveProvider::OneDrive => {
                 let url = if full.is_empty() {
@@ -371,7 +517,14 @@ impl Session {
         Ok(parent)
     }
     async fn list(&self, relative: &str) -> opendal::Result<Vec<CloudObjectMetadata>> {
-        let Some(parent) = self.lookup_full(&self.full(relative)).await? else {
+        let full_dir = self.full(relative);
+        let Some(parent) = (if self.provider == DriveProvider::Google {
+            self.lookup_google(&full_dir, false)
+                .await?
+                .map(|(item, _)| item)
+        } else {
+            self.lookup_full(&full_dir).await?
+        }) else {
             return Ok(Vec::new());
         };
         if !parent.folder {
@@ -380,6 +533,16 @@ impl Session {
         let mut items = Vec::new();
         if self.provider == DriveProvider::Google {
             items = self.google_children(&parent.id, None).await?;
+            let normalized_dir = full_dir.trim_matches('/');
+            let mut cache = self.google_ids.lock().expect("google drive id cache");
+            for item in &items {
+                let child_full = if normalized_dir.is_empty() {
+                    item.name.clone()
+                } else {
+                    format!("{normalized_dir}/{}", item.name)
+                };
+                cache.insert(child_full, item.clone());
+            }
         } else {
             let first = format!("{GRAPH}/items/{}/children", parent.id);
             let mut link = first.clone();
@@ -446,6 +609,39 @@ impl Session {
             .collect())
     }
     async fn read(&self, name: &str) -> opendal::Result<Option<Vec<u8>>> {
+        if self.provider == DriveProvider::Google {
+            let full = self.full(name);
+            let Some((item, from_cache)) = self.lookup_google(&full, true).await? else {
+                return Ok(None);
+            };
+            if item.folder {
+                return Err(invalid());
+            }
+            return match self.google_read_by_id(&item.id).await {
+                Ok(bytes) => Ok(Some(bytes)),
+                Err(error) if error.kind() == ErrorKind::NotFound => {
+                    self.google_ids
+                        .lock()
+                        .expect("google drive id cache")
+                        .invalidate_file_and_parent(&full);
+                    if !from_cache {
+                        return Ok(None);
+                    }
+                    let Some((fresh, _)) = self.lookup_google(&full, false).await? else {
+                        return Ok(None);
+                    };
+                    if fresh.folder {
+                        return Err(invalid());
+                    }
+                    match self.google_read_by_id(&fresh.id).await {
+                        Ok(bytes) => Ok(Some(bytes)),
+                        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+                        Err(err) => Err(err),
+                    }
+                }
+                Err(error) => Err(error),
+            };
+        }
         let Some(item) = self.lookup_full(&self.full(name)).await? else {
             return Ok(None);
         };
@@ -559,6 +755,11 @@ impl Session {
         {
             return Err(error);
         }
+        if self.provider == DriveProvider::Google {
+            let mut cache = self.google_ids.lock().expect("google drive id cache");
+            cache.invalidate_path(&self.full(&stage));
+            cache.invalidate_path(&self.full(name));
+        }
         if self.read(name).await?.as_deref() != Some(bytes.as_slice()) {
             return Err(invalid());
         }
@@ -611,6 +812,12 @@ impl CloudSyncRemote for OpenDalDriveRemote {
             .filter(|v| !v.is_empty() && v.len() <= 1024)
             .map(str::to_owned);
         self.run("read_conditional", |s| async move {
+            if s.provider == DriveProvider::Google {
+                return Ok(match s.read(&name).await? {
+                    Some(bytes) => CloudObjectRead::Modified { bytes, etag: None },
+                    None => CloudObjectRead::Missing,
+                });
+            }
             let Some(item) = s.lookup_full(&s.full(&name)).await? else {
                 return Ok(CloudObjectRead::Missing);
             };
@@ -658,6 +865,12 @@ impl CloudSyncRemote for OpenDalDriveRemote {
             // Strict lookup also protects Google ordinary overwrites from ambiguity.
             s.lookup_full(&s.full(&name)).await?;
             s.operator()?.write(&name, bytes.clone()).await?;
+            if s.provider == DriveProvider::Google {
+                s.google_ids
+                    .lock()
+                    .expect("google drive id cache")
+                    .invalidate_path(&s.full(&name));
+            }
             if s.read(&name).await?.as_deref() != Some(bytes.as_slice()) {
                 return Err(invalid());
             }
@@ -667,6 +880,61 @@ impl CloudSyncRemote for OpenDalDriveRemote {
     fn delete(&self, name: &str) -> Result<(), CloudSyncError> {
         let name = path(name)?;
         self.run("delete", |s| async move {
+            if s.provider == DriveProvider::Google {
+                let full = s.full(&name);
+                let Some((item, from_cache)) = s.lookup_google(&full, true).await? else {
+                    return Ok(());
+                };
+                if item.folder {
+                    return Err(conflict());
+                }
+                s.google_ids
+                    .lock()
+                    .expect("google drive id cache")
+                    .invalidate_path(&full);
+                match s
+                    .api(
+                        "PATCH",
+                        &format!("{GOOGLE_FILES}/{}", item.id),
+                        Some(json!({"trashed": true})),
+                    )
+                    .await
+                {
+                    Ok(_) => return Ok(()),
+                    Err(error) if error.kind() == ErrorKind::NotFound => {
+                        if !from_cache {
+                            return Ok(());
+                        }
+                        s.google_ids
+                            .lock()
+                            .expect("google drive id cache")
+                            .invalidate_file_and_parent(&full);
+                        let Some((fresh, _)) = s.lookup_google(&full, false).await? else {
+                            return Ok(());
+                        };
+                        if fresh.folder {
+                            return Err(conflict());
+                        }
+                        s.google_ids
+                            .lock()
+                            .expect("google drive id cache")
+                            .invalidate_path(&full);
+                        return match s
+                            .api(
+                                "PATCH",
+                                &format!("{GOOGLE_FILES}/{}", fresh.id),
+                                Some(json!({"trashed": true})),
+                            )
+                            .await
+                        {
+                            Ok(_) => Ok(()),
+                            Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+                            Err(err) => Err(err),
+                        };
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
             let Some(item) = s.lookup_full(&s.full(&name)).await? else {
                 return Ok(());
             };

@@ -1,5 +1,6 @@
 use super::metrics::{CountedRequest, CountedResponse};
 use nyaterm_core::cloud_sync::credentials::{CloudCredentialUpdate, DriveProvider};
+use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -21,6 +22,60 @@ const GOOGLE_DRIVE_UPLOAD_FILES_URL: &str = "https://www.googleapis.com/upload/d
 const GOOGLE_OAUTH_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const GOOGLE_DRIVE_FOLDER_MIME: &str = "application/vnd.google-apps.folder";
 
+#[derive(Default)]
+struct DriveIdCache {
+    folders: HashMap<String, String>,
+    files: HashMap<String, String>,
+}
+
+impl DriveIdCache {
+    fn folder_id(&self, key: &str) -> Option<String> {
+        self.folders.get(key).cloned()
+    }
+
+    fn file_id(&self, key: &str) -> Option<String> {
+        self.files.get(key).cloned()
+    }
+
+    fn insert_folder(&mut self, key: String, id: String) {
+        if !key.is_empty() && !id.is_empty() {
+            self.folders.insert(key, id);
+        }
+    }
+
+    fn insert_file(&mut self, key: String, id: String) {
+        if !key.is_empty() && !id.is_empty() {
+            self.files.insert(key, id);
+        }
+    }
+
+    fn remove_file(&mut self, key: &str) {
+        self.files.remove(key);
+    }
+
+    fn invalidate_folder(&mut self, key: &str) {
+        if key.is_empty() {
+            self.folders.clear();
+            self.files.clear();
+            return;
+        }
+        self.folders.remove(key);
+        let prefix = format!("{key}/");
+        self.folders.retain(|k, _| !k.starts_with(&prefix));
+        self.files.retain(|k, _| !k.starts_with(&prefix));
+    }
+
+    fn invalidate_file_and_parent(&mut self, segments: &[String]) {
+        let full_key = segments.join("/");
+        self.files.remove(&full_key);
+        if let Some((_, parent_segments)) = segments.split_last()
+            && !parent_segments.is_empty()
+        {
+            self.invalidate_folder(&parent_segments.join("/"));
+        }
+    }
+}
+
 pub struct NativeGoogleDriveRemote {
     pub(super) token_sink: super::CloudTokenSink,
     client: zed_reqwest::blocking::Client,
@@ -29,6 +84,7 @@ pub struct NativeGoogleDriveRemote {
     refresh_token: Mutex<nyaterm_core::SecretString>,
     client_id: Option<String>,
     client_secret: Option<nyaterm_core::SecretString>,
+    id_cache: Mutex<DriveIdCache>,
 }
 
 impl NativeGoogleDriveRemote {
@@ -58,6 +114,7 @@ impl NativeGoogleDriveRemote {
             ),
             client_id: trim_optional(settings.client_id.as_deref()),
             client_secret: trim_optional(settings.client_secret.as_deref()).map(Into::into),
+            id_cache: Mutex::new(DriveIdCache::default()),
         };
 
         if remote.bearer_token().is_empty() {
@@ -229,8 +286,47 @@ impl NativeGoogleDriveRemote {
     }
 
     fn ensure_folder_segments(&self, segments: &[String]) -> Result<String, CloudSyncError> {
+        let segments: Vec<String> = segments
+            .iter()
+            .filter(|segment| !segment.is_empty())
+            .cloned()
+            .collect();
+        if segments.is_empty() {
+            return Ok("root".to_string());
+        }
+        let (mut parent_id, start_index) = self.deepest_cached_folder(&segments);
+        for idx in start_index..segments.len() {
+            let segment = &segments[idx];
+            let next_id = if let Some(folder) = self.find_child(&parent_id, segment, true)? {
+                folder.id
+            } else {
+                match self.create_folder(&parent_id, segment) {
+                    Ok(id) => id,
+                    Err(CloudSyncError::Http { status: 404, .. }) if start_index > 0 => {
+                        self.id_cache
+                            .lock()
+                            .expect("google drive id cache lock")
+                            .invalidate_folder(&segments[..idx].join("/"));
+                        return self.ensure_folder_segments_uncached(&segments);
+                    }
+                    Err(error) => return Err(error),
+                }
+            };
+            self.id_cache
+                .lock()
+                .expect("google drive id cache lock")
+                .insert_folder(segments[..=idx].join("/"), next_id.clone());
+            parent_id = next_id;
+        }
+        Ok(parent_id)
+    }
+
+    fn ensure_folder_segments_uncached(
+        &self,
+        segments: &[String],
+    ) -> Result<String, CloudSyncError> {
         let mut parent_id = "root".to_string();
-        for segment in segments {
+        for (idx, segment) in segments.iter().enumerate() {
             if segment.is_empty() {
                 continue;
             }
@@ -239,8 +335,23 @@ impl NativeGoogleDriveRemote {
             } else {
                 self.create_folder(&parent_id, segment)?
             };
+            self.id_cache
+                .lock()
+                .expect("google drive id cache lock")
+                .insert_folder(segments[..=idx].join("/"), parent_id.clone());
         }
         Ok(parent_id)
+    }
+
+    fn deepest_cached_folder(&self, segments: &[String]) -> (String, usize) {
+        let cache = self.id_cache.lock().expect("google drive id cache lock");
+        for len in (1..=segments.len()).rev() {
+            let key = segments[..len].join("/");
+            if let Some(id) = cache.folder_id(&key) {
+                return (id, len);
+            }
+        }
+        ("root".to_string(), 0)
     }
 
     fn locate_file(&self, path: &str) -> Result<Option<GoogleDriveFile>, CloudSyncError> {
@@ -248,22 +359,46 @@ impl NativeGoogleDriveRemote {
         let Some((file_name, parent_segments)) = segments.split_last() else {
             return Ok(None);
         };
+        let full_key = segments.join("/");
+        if let Some(id) = self
+            .id_cache
+            .lock()
+            .expect("google drive id cache lock")
+            .file_id(&full_key)
+        {
+            return Ok(Some(GoogleDriveFile { id }));
+        }
         let parent_id = match self.locate_folder_segments(parent_segments)? {
             Some(parent_id) => parent_id,
             None => return Ok(None),
         };
-        self.find_child(&parent_id, file_name, false)
+        let found = self.find_child(&parent_id, file_name, false)?;
+        if let Some(ref file) = found {
+            self.id_cache
+                .lock()
+                .expect("google drive id cache lock")
+                .insert_file(full_key, file.id.clone());
+        }
+        Ok(found)
     }
 
     fn locate_folder_segments(
         &self,
         segments: &[String],
     ) -> Result<Option<String>, CloudSyncError> {
-        let mut parent_id = "root".to_string();
-        for segment in segments {
+        if segments.is_empty() {
+            return Ok(Some("root".to_string()));
+        }
+        let (mut parent_id, start_index) = self.deepest_cached_folder(segments);
+        for idx in start_index..segments.len() {
+            let segment = &segments[idx];
             let Some(folder) = self.find_child(&parent_id, segment, true)? else {
                 return Ok(None);
             };
+            self.id_cache
+                .lock()
+                .expect("google drive id cache lock")
+                .insert_folder(segments[..=idx].join("/"), folder.id.clone());
             parent_id = folder.id;
         }
         Ok(Some(parent_id))
@@ -336,7 +471,12 @@ impl NativeGoogleDriveRemote {
         ))
     }
 
-    fn create_file(&self, parent_id: &str, name: &str, bytes: &[u8]) -> Result<(), CloudSyncError> {
+    fn create_file(
+        &self,
+        parent_id: &str,
+        name: &str,
+        bytes: &[u8],
+    ) -> Result<String, CloudSyncError> {
         let (boundary, body) = google_drive_multipart_body(parent_id, name, bytes)?;
         let content_type = format!("multipart/related; boundary={boundary}");
         let response = self.send_authorized(|client, token| {
@@ -347,7 +487,28 @@ impl NativeGoogleDriveRemote {
                 .query(&[("uploadType", "multipart"), ("fields", "id")])
                 .body(body.clone())
         })?;
-        google_drive_expect_success(response, "Google Drive file create")
+        let status = response.status();
+        let _retry_after_seconds = super::helpers::retry_after_seconds(response.headers());
+        let body = response.text_counted()?;
+        if !status.is_success() {
+            return Err(super::helpers::http_failure(
+                "Google Drive",
+                "Google Drive file create",
+                status.as_u16(),
+                _retry_after_seconds,
+            ));
+        }
+        Ok(serde_json::from_str::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|value| {
+                value
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .map(ToOwned::to_owned)
+            })
+            .unwrap_or_default())
     }
 
     fn update_file_content(&self, file_id: &str, bytes: &[u8]) -> Result<(), CloudSyncError> {
@@ -363,16 +524,20 @@ impl NativeGoogleDriveRemote {
         google_drive_expect_success(response, "Google Drive file update")
     }
 
-    fn delete_file(&self, file_id: &str) -> Result<(), CloudSyncError> {
+    fn delete_file(&self, file_id: &str) -> Result<bool, CloudSyncError> {
         let url = format!("{GOOGLE_DRIVE_FILES_URL}/{file_id}");
         let response = self.send_authorized(|client, token| {
             client
                 .delete(&url)
                 .header(AUTHORIZATION, format!("Bearer {token}"))
         })?;
-        if response.status().is_success() || response.status() == StatusCode::NOT_FOUND {
+        if response.status().is_success() {
             let _ = response.bytes_counted();
-            return Ok(());
+            return Ok(true);
+        }
+        if response.status() == StatusCode::NOT_FOUND {
+            let _ = response.bytes_counted();
+            return Ok(false);
         }
         let status = response.status();
         let _retry_after_seconds = super::helpers::retry_after_seconds(response.headers());
@@ -385,11 +550,16 @@ impl NativeGoogleDriveRemote {
         ))
     }
 
-    fn list_child_files(&self, parent_id: &str) -> Result<Vec<String>, CloudSyncError> {
+    fn list_child_files(
+        &self,
+        parent_id: &str,
+        parent_segments: &[String],
+    ) -> Result<Vec<String>, CloudSyncError> {
         let query = format!(
             "{} in parents and trashed = false",
             google_drive_query_literal(parent_id)
         );
+        let parent_key = parent_segments.join("/");
         let mut page_token: Option<String> = None;
         let mut progress = super::listing::ListingProgress::default();
         let mut names = Vec::new();
@@ -424,6 +594,21 @@ impl NativeGoogleDriveRemote {
             }
             let page = parse_google_drive_list_page(&body)?;
             progress.observe(&page.names, page.next_page_token.as_deref())?;
+            if !page.entries.is_empty() {
+                let mut cache = self.id_cache.lock().expect("google drive id cache lock");
+                for entry in page.entries {
+                    let child_key = if parent_key.is_empty() {
+                        entry.name
+                    } else {
+                        format!("{parent_key}/{}", entry.name)
+                    };
+                    if entry.is_folder {
+                        cache.insert_folder(child_key, entry.id);
+                    } else {
+                        cache.insert_file(child_key, entry.id);
+                    }
+                }
+            }
             names.extend(page.names);
             page_token = page.next_page_token;
             if page_token.is_none() {
@@ -470,8 +655,15 @@ fn unique_google_drive_child(
     Ok(found)
 }
 
+pub(super) struct GoogleDriveListEntry {
+    pub(super) id: String,
+    pub(super) name: String,
+    pub(super) is_folder: bool,
+}
+
 pub(super) struct GoogleDriveListPage {
     pub(super) names: Vec<String>,
+    pub(super) entries: Vec<GoogleDriveListEntry>,
     pub(super) next_page_token: Option<String>,
 }
 
@@ -485,25 +677,40 @@ pub(super) fn parse_google_drive_list_page(
     {
         return Err(super::listing::invalid());
     }
-    let entries = value
+    let files = value
         .get("files")
         .and_then(serde_json::Value::as_array)
         .ok_or_else(super::listing::invalid)?;
     let mut names = Vec::new();
-    for file in entries {
+    let mut entries = Vec::new();
+    for file in files {
         let name = super::listing::name(file)?;
         let mime = file
             .get("mimeType")
             .and_then(serde_json::Value::as_str)
             .filter(|mime| !mime.is_empty())
             .ok_or_else(super::listing::invalid)?;
-        if mime != GOOGLE_DRIVE_FOLDER_MIME {
+        let is_folder = mime == GOOGLE_DRIVE_FOLDER_MIME;
+        if let Some(id) = file
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        {
+            entries.push(GoogleDriveListEntry {
+                id: id.to_owned(),
+                name: name.clone(),
+                is_folder,
+            });
+        }
+        if !is_folder {
             names.push(name);
         }
     }
     let next_page_token = super::listing::next(&value, "nextPageToken")?;
     Ok(GoogleDriveListPage {
         names,
+        entries,
         next_page_token,
     })
 }
@@ -520,10 +727,36 @@ impl CloudSyncRemote for NativeGoogleDriveRemote {
     }
 
     fn read_if_exists(&self, path: &str) -> Result<Option<Vec<u8>>, CloudSyncError> {
+        let segments = drive_remote_segments(&self.root, path);
+        if segments.is_empty() {
+            return Ok(None);
+        }
+        let full_key = segments.join("/");
+        let cached_id = self
+            .id_cache
+            .lock()
+            .expect("google drive id cache lock")
+            .file_id(&full_key);
+        if let Some(file_id) = cached_id {
+            if let Some(bytes) = self.read_file_content(&file_id)? {
+                return Ok(Some(bytes));
+            }
+            self.id_cache
+                .lock()
+                .expect("google drive id cache lock")
+                .invalidate_file_and_parent(&segments);
+        }
         let Some(file) = self.locate_file(path)? else {
             return Ok(None);
         };
-        self.read_file_content(&file.id)
+        let content = self.read_file_content(&file.id)?;
+        if content.is_none() {
+            self.id_cache
+                .lock()
+                .expect("google drive id cache lock")
+                .remove_file(&full_key);
+        }
+        Ok(content)
     }
 
     fn write(&self, path: &str, bytes: &[u8]) -> Result<(), CloudSyncError> {
@@ -533,19 +766,100 @@ impl CloudSyncRemote for NativeGoogleDriveRemote {
                 path: path.to_string(),
             });
         };
+        let full_key = segments.join("/");
+        let cached_id = self
+            .id_cache
+            .lock()
+            .expect("google drive id cache lock")
+            .file_id(&full_key);
+        if let Some(file_id) = cached_id {
+            match self.update_file_content(&file_id, bytes) {
+                Ok(()) => return Ok(()),
+                Err(CloudSyncError::Http { status: 404, .. }) => {
+                    self.id_cache
+                        .lock()
+                        .expect("google drive id cache lock")
+                        .invalidate_file_and_parent(&segments);
+                }
+                Err(error) => return Err(error),
+            }
+        }
         let parent_id = self.ensure_folder_segments(parent_segments)?;
         if let Some(existing) = self.find_child(&parent_id, file_name, false)? {
-            self.update_file_content(&existing.id, bytes)
+            self.id_cache
+                .lock()
+                .expect("google drive id cache lock")
+                .insert_file(full_key.clone(), existing.id.clone());
+            match self.update_file_content(&existing.id, bytes) {
+                Ok(()) => Ok(()),
+                Err(CloudSyncError::Http { status: 404, .. }) => {
+                    self.id_cache
+                        .lock()
+                        .expect("google drive id cache lock")
+                        .invalidate_file_and_parent(&segments);
+                    let fresh_parent = self.ensure_folder_segments_uncached(parent_segments)?;
+                    let created_id = self.create_file(&fresh_parent, file_name, bytes)?;
+                    self.id_cache
+                        .lock()
+                        .expect("google drive id cache lock")
+                        .insert_file(full_key, created_id);
+                    Ok(())
+                }
+                Err(error) => Err(error),
+            }
         } else {
-            self.create_file(&parent_id, file_name, bytes)
+            let created_id = match self.create_file(&parent_id, file_name, bytes) {
+                Ok(id) => id,
+                Err(CloudSyncError::Http { status: 404, .. }) => {
+                    self.id_cache
+                        .lock()
+                        .expect("google drive id cache lock")
+                        .invalidate_file_and_parent(&segments);
+                    let fresh_parent = self.ensure_folder_segments_uncached(parent_segments)?;
+                    self.create_file(&fresh_parent, file_name, bytes)?
+                }
+                Err(error) => return Err(error),
+            };
+            self.id_cache
+                .lock()
+                .expect("google drive id cache lock")
+                .insert_file(full_key, created_id);
+            Ok(())
         }
     }
 
     fn delete(&self, path: &str) -> Result<(), CloudSyncError> {
+        let segments = drive_remote_segments(&self.root, path);
+        if segments.is_empty() {
+            return Ok(());
+        }
+        let full_key = segments.join("/");
+        let cached_id = {
+            let mut cache = self.id_cache.lock().expect("google drive id cache lock");
+            let id = cache.file_id(&full_key);
+            cache.remove_file(&full_key);
+            id
+        };
+        if let Some(file_id) = cached_id {
+            if self.delete_file(&file_id)? {
+                return Ok(());
+            }
+            // Cached ID returned 404: clear parent folder cache and retry lookup once
+            // in case the remote file was replaced externally under a new ID.
+            self.id_cache
+                .lock()
+                .expect("google drive id cache lock")
+                .invalidate_file_and_parent(&segments);
+        }
         let Some(file) = self.locate_file(path)? else {
             return Ok(());
         };
-        self.delete_file(&file.id)
+        self.id_cache
+            .lock()
+            .expect("google drive id cache lock")
+            .remove_file(&full_key);
+        let _ = self.delete_file(&file.id)?;
+        Ok(())
     }
 
     fn list_files(&self, path: &str) -> Result<Vec<String>, CloudSyncError> {
@@ -554,7 +868,7 @@ impl CloudSyncRemote for NativeGoogleDriveRemote {
             return Ok(Vec::new());
         };
         let prefix = path.trim().trim_matches('/');
-        self.list_child_files(&parent_id).map(|names| {
+        self.list_child_files(&parent_id, &segments).map(|names| {
             names
                 .into_iter()
                 .map(|name| {
@@ -635,7 +949,18 @@ fn map_google_drive_http_error(error: zed_reqwest::Error) -> CloudSyncError {
 
 #[cfg(test)]
 mod lookup_tests {
-    use super::unique_google_drive_child;
+    use super::{NativeGoogleDriveRemote, unique_google_drive_child};
+    use crate::metrics::with_test_drive_http;
+    use crate::test_support::DriveFixture;
+    use nyaterm_core::{CloudSyncRemote, OAuthDriveSyncSettings};
+
+    fn test_settings() -> OAuthDriveSyncSettings {
+        OAuthDriveSyncSettings {
+            root: "apps/nyaterm".to_string(),
+            access_token: Some("access".into()),
+            ..Default::default()
+        }
+    }
 
     #[test]
     fn duplicate_files_or_folders_fail_instead_of_hiding_a_device_branch() {
@@ -658,5 +983,115 @@ mod lookup_tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn repeated_reads_in_same_directory_reuse_cached_folder_and_file_ids() {
+        let fixture = DriveFixture::new();
+        with_test_drive_http(&fixture.server.endpoint, || {
+            let remote = NativeGoogleDriveRemote::new(&test_settings()).unwrap();
+            remote.write("space/sync/v5/a.bin", b"alpha").unwrap();
+            remote.write("space/sync/v5/b.bin", b"beta").unwrap();
+            remote.write("space/sync/v5/c.bin", b"gamma").unwrap();
+
+            // Fresh remote starts with an empty cache.
+            let reader = NativeGoogleDriveRemote::new(&test_settings()).unwrap();
+            fixture.server.requests.lock().unwrap().clear();
+
+            // First read resolves apps -> nyaterm -> space -> sync -> v5 (5 folder queries)
+            // + a.bin (1 file query) + 1 media download = 7 requests.
+            assert_eq!(
+                reader.read_if_exists("space/sync/v5/a.bin").unwrap().as_deref(),
+                Some(b"alpha".as_slice())
+            );
+            let after_first = fixture.server.requests.lock().unwrap().len();
+            assert_eq!(after_first, 7);
+
+            // Second read in the same directory reuses the cached parent folder ID:
+            // only 1 file query + 1 media download = 2 requests (no parent folder queries).
+            assert_eq!(
+                reader.read_if_exists("space/sync/v5/b.bin").unwrap().as_deref(),
+                Some(b"beta".as_slice())
+            );
+            let after_second = fixture.server.requests.lock().unwrap().len();
+            assert_eq!(after_second - after_first, 2);
+
+            // Listing the directory batch-caches c.bin's file ID, so reading c.bin
+            // issues only 1 media download request (0 folder or file lookup queries).
+            let listed = reader.list_files("space/sync/v5").unwrap();
+            assert_eq!(listed.len(), 3);
+            let after_list = fixture.server.requests.lock().unwrap().len();
+            assert_eq!(
+                reader.read_if_exists("space/sync/v5/c.bin").unwrap().as_deref(),
+                Some(b"gamma".as_slice())
+            );
+            let after_third = fixture.server.requests.lock().unwrap().len();
+            assert_eq!(after_third - after_list, 1);
+        });
+    }
+
+    #[test]
+    fn stale_cached_file_id_recovers_after_404_on_read_write_and_delete() {
+        let fixture = DriveFixture::new();
+        with_test_drive_http(&fixture.server.endpoint, || {
+            let remote = NativeGoogleDriveRemote::new(&test_settings()).unwrap();
+            remote.write("space/sync/item.bin", b"v1").unwrap();
+            assert_eq!(
+                remote.read_if_exists("space/sync/item.bin").unwrap().as_deref(),
+                Some(b"v1".as_slice())
+            );
+
+            // Simulate external replacement: delete old node and insert a new node with a new ID.
+            {
+                let mut state = fixture.state.lock().unwrap();
+                let (old_id, parent_id) = state
+                    .nodes
+                    .iter()
+                    .find(|(_, node)| node.name == "item.bin" && !node.folder)
+                    .map(|(id, node)| (id.clone(), node.parent.clone()))
+                    .unwrap();
+                state.nodes.remove(&old_id);
+                state.insert(&parent_id, "item.bin", false, b"v2-external".to_vec());
+            }
+
+            // Read hits 404 on stale cached ID, invalidates cache, re-locates, and returns v2.
+            assert_eq!(
+                remote.read_if_exists("space/sync/item.bin").unwrap().as_deref(),
+                Some(b"v2-external".as_slice())
+            );
+
+            // Replace externally again, then verify write recovers on 404.
+            {
+                let mut state = fixture.state.lock().unwrap();
+                let (old_id, parent_id) = state
+                    .nodes
+                    .iter()
+                    .find(|(_, node)| node.name == "item.bin" && !node.folder)
+                    .map(|(id, node)| (id.clone(), node.parent.clone()))
+                    .unwrap();
+                state.nodes.remove(&old_id);
+                state.insert(&parent_id, "item.bin", false, b"v3-external".to_vec());
+            }
+            remote.write("space/sync/item.bin", b"v4-written").unwrap();
+            assert_eq!(
+                remote.read_if_exists("space/sync/item.bin").unwrap().as_deref(),
+                Some(b"v4-written".as_slice())
+            );
+
+            // Replace externally again, then verify delete recovers on 404 and removes the new ID.
+            {
+                let mut state = fixture.state.lock().unwrap();
+                let (old_id, parent_id) = state
+                    .nodes
+                    .iter()
+                    .find(|(_, node)| node.name == "item.bin" && !node.folder)
+                    .map(|(id, node)| (id.clone(), node.parent.clone()))
+                    .unwrap();
+                state.nodes.remove(&old_id);
+                state.insert(&parent_id, "item.bin", false, b"v5-external".to_vec());
+            }
+            remote.delete("space/sync/item.bin").unwrap();
+            assert!(remote.read_if_exists("space/sync/item.bin").unwrap().is_none());
+        });
     }
 }
