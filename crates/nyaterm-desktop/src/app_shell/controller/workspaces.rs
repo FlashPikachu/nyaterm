@@ -494,6 +494,8 @@ impl DesktopController {
             return false;
         }
         self.process_quitting = true;
+        #[cfg(windows)]
+        self.system_shutdown.publish(true, cx);
         self.idle_lock.suspend();
         self.auto_sync.operations.pause_and_cancel();
         true
@@ -502,6 +504,8 @@ impl DesktopController {
     pub fn cancel_process_quit(&mut self, cx: &mut Context<Self>) {
         self.restart.cancel();
         self.process_quitting = false;
+        #[cfg(windows)]
+        self.system_shutdown.publish(false, cx);
         self.request_idle_lock_refresh(cx);
         self.auto_sync.operations.resume();
     }

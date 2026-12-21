@@ -460,6 +460,30 @@ pub(super) const DEFINITIONS: &[Definition] = &[
     },
     Definition {
         tab: SettingsTab::TerminalGeneral,
+        key: "settings.defaultLocalShell",
+        description: Some("settings.defaultLocalShellDesc"),
+        parent: "settings.localTerminal",
+        anchor: None,
+        aliases: "pwsh powershell cmd bash wsl zsh fish",
+    },
+    Definition {
+        tab: SettingsTab::TerminalGeneral,
+        key: "settings.localShellPath",
+        description: Some("settings.localShellPathDesc"),
+        parent: "settings.localTerminal",
+        anchor: None,
+        aliases: "shell executable",
+    },
+    Definition {
+        tab: SettingsTab::TerminalGeneral,
+        key: "settings.localShellArgs",
+        description: Some("settings.localShellArgsDesc"),
+        parent: "settings.localTerminal",
+        anchor: None,
+        aliases: "shell arguments",
+    },
+    Definition {
+        tab: SettingsTab::TerminalGeneral,
         key: "settings.scrollbackLines",
         description: None,
         parent: "settings.sessionBehavior",
@@ -569,7 +593,7 @@ pub(super) const DEFINITIONS: &[Definition] = &[
         description: Some("settings.timestampFormatDesc"),
         parent: "settings.sessionBehavior",
         anchor: None,
-        aliases: "",
+        aliases: "HH:mm:ss YYYY-MM-DD SSS",
     },
     Definition {
         tab: SettingsTab::TerminalGeneral,
@@ -625,7 +649,7 @@ pub(super) const DEFINITIONS: &[Definition] = &[
         description: Some("settings.actionLinksDesc"),
         parent: "__page__",
         anchor: None,
-        aliases: "",
+        aliases: "IP MAC host:port URL 压缩包 archive",
     },
     Definition {
         tab: SettingsTab::TerminalGeneral,
@@ -649,7 +673,7 @@ pub(super) const DEFINITIONS: &[Definition] = &[
         description: Some("settings.lineRoleHighlightingHint"),
         parent: "settings.keywordHighlighting",
         anchor: None,
-        aliases: "",
+        aliases: "ip addr ps aux docker ps systemctl",
     },
     Definition {
         tab: SettingsTab::TerminalGeneral,
@@ -1610,6 +1634,14 @@ pub(super) const DEFINITIONS: &[Definition] = &[
         parent: "__page__",
         anchor: None,
         aliases: "",
+    },
+    Definition {
+        tab: SettingsTab::TerminalGeneral,
+        key: "settings.localTerminal",
+        description: None,
+        parent: "__page__",
+        anchor: None,
+        aliases: "shell",
     },
     Definition {
         tab: SettingsTab::TerminalGeneral,

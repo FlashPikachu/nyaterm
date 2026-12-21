@@ -67,12 +67,31 @@ impl ThemePalette {
         }
     }
 
+    /// The component kit uses one label color for normal, hover and pressed
+    /// states. Keep the palette fill intact and adjust only a failing state.
+    pub fn button_colors(self, fill: u32, hover: u32) -> (u32, u32) {
+        let label = ensure_contrast(self.on_primary, fill, 4.5);
+        let hover = if contrast_ratio(label, hover) >= 4.5 {
+            hover
+        } else {
+            self.hover_fill_for_text(fill, label)
+        };
+        (label, hover)
+    }
+
+    pub fn muted_text_on(self, background: u32) -> u32 {
+        ensure_contrast(self.text_muted, background, 4.5)
+    }
+
     /// Hover fill that improves contrast against the normal-state label color.
     ///
     /// Move a little toward white behind dark text, or toward black behind light
     /// text, instead of swapping to a hard-coded green that may lose contrast.
     pub fn hover_fill(self, fill: u32) -> u32 {
-        let text = self.text_on_fill(fill);
+        self.hover_fill_for_text(fill, self.text_on_fill(fill))
+    }
+
+    fn hover_fill_for_text(self, fill: u32, text: u32) -> u32 {
         let toward = if relative_luminance(text) < relative_luminance(fill) {
             0xffffff
         } else {
@@ -311,9 +330,8 @@ fn ensure_contrast(fg: u32, bg: u32, min_ratio: f32) -> u32 {
     if contrast_ratio(fg, bg) >= min_ratio {
         return fg;
     }
-    let bg_lum = relative_luminance(bg);
-    // Prefer lightening on dark bg, darkening on light bg.
-    let target_toward_white = bg_lum < 0.5;
+    // Mid-tone fills can be too bright for white even below 0.5 luminance.
+    let target_toward_white = contrast_ratio(0xffffff, bg) >= contrast_ratio(0, bg);
     let mut best = fg;
     let mut best_ratio = contrast_ratio(fg, bg);
     for step in 1..=24 {
@@ -1256,6 +1274,35 @@ mod tests {
     }
 
     #[test]
+    fn filled_buttons_and_secondary_labels_are_readable_for_all_themes() {
+        for &id in super::APPEARANCE_THEME_IDS {
+            let p = super::theme_palette(id);
+            for (fill, hover) in [
+                (p.primary, p.primary_hover),
+                (p.danger, p.danger_hover),
+                (p.success, p.success),
+                (p.warning, p.warning),
+            ] {
+                let (label, hot) = p.button_colors(fill, hover);
+                assert!(super::contrast_ratio(label, fill) >= 4.5, "{id} {fill:x}");
+                assert!(super::contrast_ratio(label, hot) >= 4.5, "{id} {hot:x}");
+                if super::contrast_ratio(p.on_primary, fill) >= 4.5 {
+                    assert_eq!(label, p.on_primary);
+                }
+                if super::contrast_ratio(label, hover) >= 4.5 {
+                    assert_eq!(hot, hover);
+                }
+            }
+            for surface in [p.surface, p.surface_elevated, p.input] {
+                assert!(
+                    super::contrast_ratio(p.muted_text_on(surface), surface) >= 4.5,
+                    "{id}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn confirm_buttons_stay_readable_on_pale_accent_fills() {
         // Dracula's link and success colors are pale: white text is ~1.4:1 there.
         let dracula = theme_palette("dracula");
@@ -1331,14 +1378,19 @@ mod tests {
     }
 
     #[test]
-    fn nya_modern_palettes_follow_vscode_modern_surface_layers() {
+    fn nya_dark_uses_dark_2026_editor_background_for_the_terminal() {
         let dark = theme_palette("nya-modern-dark");
-        assert_eq!(dark.bg, 0x181818, "dark activity and shell background");
-        assert_eq!(dark.surface, 0x1f1f1f, "dark editor and panel surface");
-        assert_eq!(dark.input, 0x313131, "dark input background");
+        assert_eq!(dark.bg, 0x191a1b);
+        assert_eq!(dark.surface, 0x121314);
+        assert_eq!(dark.terminal_bg, dark.surface);
+        assert_eq!(dark.input, 0x202122);
+        assert_eq!(dark.hover, 0x292a2b);
+        assert_eq!(dark.border, 0x303132);
         assert_eq!(dark.primary, 0x0078d4, "dark action blue");
-        assert_eq!(dark.terminal_bg, 0x1f1f1f, "dark terminal background");
+    }
 
+    #[test]
+    fn nya_light_follows_vscode_light_modern_surface_layers() {
         let light = theme_palette("nya-modern-light");
         assert_eq!(light.bg, 0xf8f8f8, "light activity and shell background");
         assert_eq!(light.surface, 0xffffff, "light editor and panel surface");

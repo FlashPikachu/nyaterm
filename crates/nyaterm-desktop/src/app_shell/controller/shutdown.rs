@@ -210,6 +210,9 @@ impl DesktopController {
     ) {
         self.http_mcp_owner_closed(workspace_id, cx);
         self.tab_drag.close(workspace_id);
+        #[cfg(windows)]
+        self.system_shutdown
+            .forget(workspace_id, self.process_quitting, cx);
         let Some(entry) = self.windows.remove(&workspace_id) else {
             self.closing_workspaces.remove(&workspace_id);
             self.request_tray_refresh(cx);
